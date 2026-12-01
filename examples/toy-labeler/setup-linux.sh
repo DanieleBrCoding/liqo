@@ -165,7 +165,8 @@ install_liqoctl() {
 }
 
 install_go() {
-  local v; v="$(awk '/^go /{print $2; exit}' "$ROOT/go.mod")"
+  local v; v="$(awk '/^go[ \t]+/{sub(/\r$/, "", $2); print $2; exit}' "$ROOT/go.mod")"
+  [ -n "$v" ] || die "Versione Go non trovata in $ROOT/go.mod."
   info "Installazione Go $v in /usr/local/go..."
   curl -fsSL "https://go.dev/dl/go${v}.linux-${ARCH}.tar.gz" -o /tmp/go.tgz || die "Download Go fallito."
   $SUDO rm -rf /usr/local/go && $SUDO tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz
