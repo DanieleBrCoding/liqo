@@ -37,7 +37,9 @@ func EndpointsApply(endpoints []discoveryv1.Endpoint) []*discoveryv1apply.Endpoi
 
 	for i := range endpoints {
 		ep := &endpoints[i]
-		conditions := &discoveryv1apply.EndpointConditionsApplyConfiguration{Ready: ep.Conditions.Ready}
+		conditions := &discoveryv1apply.EndpointConditionsApplyConfiguration{
+			Ready: ep.Conditions.Ready, Serving: ep.Conditions.Serving, Terminating: ep.Conditions.Terminating,
+		}
 
 		epApply := discoveryv1apply.Endpoint().
 			WithAddresses(ep.Addresses...).

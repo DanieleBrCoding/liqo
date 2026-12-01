@@ -36,8 +36,8 @@ const (
 	IndirectEndpointSliceSuffix = "-indirect"
 
 	// IndirectEndpointSliceLabelKey is the label key used to mark an indirect ShadowEndpointSlice (and the
-	// resulting EndpointSlice). The indirect EPS carries IPAM-remapped addresses and intentionally does NOT
-	// have the kubernetes.io/service-name label, so kube-proxy on the provider cluster does not use it.
+	// resulting EndpointSlice). The indirect ShadowEndpointSlice carries IPAM-remapped addresses without
+	// the service label; the ShadowEndpointSlice controller selects its availability on the provider.
 	IndirectEndpointSliceLabelKey = "liqo.io/indirect-endpointslice"
 )
 
@@ -113,7 +113,7 @@ func RemoteShadowEndpointSlice(local *discoveryv1.EndpointSlice, remote *offload
 // NOT bound to the Service in the provider cluster: the kubernetes.io/service-name label is removed so that
 // kube-proxy does not route traffic through it. The resulting EndpointSlice is available for inspection but
 // not in active use by the Service. It is used as a fallback mechanism to ensure connectivity when direct connections are
-// enabled, but the connection between provider clusters is down or not working properly. 
+// enabled, but the connection between provider clusters is down or not working properly.
 func RemoteIndirectShadowEndpointSlice(local *discoveryv1.EndpointSlice, remote *offloadingv1beta1.ShadowEndpointSlice,
 	localNodeClient corev1listers.NodeLister, targetNamespace string, translator EndpointTranslator,
 	forgingOpts *ForgingOpts) *offloadingv1beta1.ShadowEndpointSlice {

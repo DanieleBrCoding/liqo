@@ -300,22 +300,10 @@ var _ = Describe("ConnectionFailover Reconciler", func() {
 				Expect(eps.Annotations).To(HaveKeyWithValue(consts.DirectConnectionFailoverAnnotation, "true"))
 			})
 
-			// ────────────────────────────────────────────────────────────────
-			// BUG FIX TEST
-			//
-			// When the EPS is first created via a non-SSA r.Create call, the
-			// API server records kubernetes.io/service-name in a managed-fields
-			// entry with operation="Update". A later SSA Apply that omits the
-			// label only removes it from the operation="Apply" record; the
-			// "Update" record retains ownership and the label stays in the
-			// object. The fix: the failover controller deletes the label in the
-			// same MergeFrom patch that sets the annotation, bypassing managed-
-			// field ownership entirely.
-			// ────────────────────────────────────────────────────────────────
-			It("should remove kubernetes.io/service-name from the direct EPS", func() {
+			It("should retain the service label on the direct EPS", func() {
 				eps := &discoveryv1.EndpointSlice{}
 				Expect(fakeClient.Get(ctx, types.NamespacedName{Name: testEPSName, Namespace: testNamespace}, eps)).To(Succeed())
-				Expect(eps.Labels).NotTo(HaveKey(discoveryv1.LabelServiceName))
+				Expect(eps.Labels).To(HaveKeyWithValue(discoveryv1.LabelServiceName, testSvcName))
 			})
 		})
 
@@ -521,7 +509,7 @@ var _ = Describe("ConnectionFailover Reconciler", func() {
 			eps := &discoveryv1.EndpointSlice{}
 			Expect(fakeClient.Get(ctx, types.NamespacedName{Name: testEPSName, Namespace: testNamespace}, eps)).To(Succeed())
 			Expect(eps.Annotations).To(HaveKeyWithValue(consts.DirectConnectionFailoverAnnotation, "true"))
-			Expect(eps.Labels).NotTo(HaveKey(discoveryv1.LabelServiceName))
+			Expect(eps.Labels).To(HaveKeyWithValue(discoveryv1.LabelServiceName, testSvcName))
 		})
 
 		It("should not touch the healthy cluster's EPS", func() {

@@ -110,8 +110,7 @@ const (
 
 	// DirectConnectionFailoverAnnotation is the annotation key set on an EndpointSlice by the connection
 	// failover controller when the direct provider-to-provider Connection is down. While this annotation is
-	// present the ShadowEndpointSlice controller skips reconciliation for that EPS, preserving the
-	// hub-and-spoke (indirect) addresses that the failover controller has patched in.
+	// present the ShadowEndpointSlice controller makes the indirect path available to the Service.
 	DirectConnectionFailoverAnnotation = "liqo.io/direct-connection-failover"
 
 	// LatencyPreferIndirectAnnotation requests the indirect endpoint independently of network failover.

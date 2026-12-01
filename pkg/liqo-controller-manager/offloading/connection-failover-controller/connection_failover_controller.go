@@ -135,9 +135,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 }
 
 // reconcileFailoverForEPS sets or removes DirectConnectionFailoverAnnotation on the direct EPS.
-// The annotation is the signal the ShadowEPS controller observes: it swaps which EPS carries
-// kubernetes.io/service-name, steering kube-proxy to the hub-and-spoke path without freezing
-// or copying endpoints (both EPS continue to be updated normally).
+// The annotation signals the ShadowEPS controller to select the hub-and-spoke path.
 func (r *Reconciler) reconcileFailoverForEPS(ctx context.Context, name, namespace string, connectionUp bool) error {
 	var directEPS discoveryv1.EndpointSlice
 	if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, &directEPS); err != nil {
@@ -177,13 +175,6 @@ func (r *Reconciler) reconcileFailoverForEPS(ctx context.Context, name, namespac
 		directEPS.Annotations = make(map[string]string)
 	}
 	directEPS.Annotations[consts.DirectConnectionFailoverAnnotation] = "true"
-	// Explicitly remove kubernetes.io/service-name in the same non-SSA patch.
-	// The EPS was created via a non-SSA r.Create call whose managed-fields record
-	// (operation="Update") retains ownership of the label.  An SSA Apply that omits
-	// the label only removes it from the "Apply" record; the "Update" record keeps
-	// the field alive in the object.  Deleting it here (non-SSA MergeFrom) removes
-	// it from the live object regardless of managed-field ownership.
-	delete(directEPS.Labels, discoveryv1.LabelServiceName)
 	if err := r.Patch(ctx, &directEPS, snapshot, client.FieldOwner(ctrlFieldManager)); err != nil {
 		klog.Errorf("connection-failover: failed to set failover annotation on EPS %s/%s: %v", namespace, name, err)
 		return err

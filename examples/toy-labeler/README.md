@@ -422,3 +422,40 @@ examples/toy-labeler/
 │   └── toy-labeler-deploy.yaml    ← manifest per deploy controller come pod
 └── liqo_kubeconf_*                ← kubeconfig generati (gitignore)
 ```
+# Demo Linux: scelta del percorso
+
+`setup-linux.sh` prepara `demo-server` su provider2, aggiorna i template
+VirtualNode e compila le immagini. Dopo avere aggiornato il codice, ricompilare
+sia le immagini Liqo sia l'immagine del toy-labeler-controller tramite lo
+script; un controller gia' in esecuzione va riavviato per usare la nuova immagine.
+Non e' necessario ricreare i cluster. Il manifest del controller configura
+`TARGET_SERVICE=demo-server` e `TARGET_CLUSTER=provider2`.
+
+Il controller misura direttamente i due indirizzi degli EndpointSlice di
+`demo-server` che si riferiscono allo stesso pod remoto. La demo supporta
+una sola coppia di endpoint: se la coppia manca, non e' pronta o e' ambigua,
+il controller segnala un errore e non cambia percorso. La preferenza di
+latenza e' distinta dal failover di rete Liqo, che ha sempre precedenza.
+Entrambi gli EndpointSlice mantengono l'etichetta del Service; il percorso
+non selezionato e' `ready=false` e `serving=false`, ma il controller puo'
+comunque misurarne l'indirizzo. I log confermano la selezione negli
+EndpointSlice, non l'avvenuto aggiornamento delle regole kube-proxy.
+
+`demo-run-all.sh` apre i log, gli ascolti sui gateway e richieste HTTP al
+Service. Per mostrare nei pannelli dei gateway solo il traffico TCP sulla porta
+80, senza i ping ICMP di misura, avviare `./demo-run-all.sh --http-only`.
+Senza l'opzione sono mostrati sia ICMP sia TCP porta 80. Il filtro riguarda
+solo la visualizzazione: il controller continua a misurare con i ping.
+Se la sessione tmux e' gia' attiva, chiuderla con `./demo-run-all.sh --stop`
+prima di riavviarla con il filtro desiderato. Anche `demo-listen.sh` accetta
+`--http-only` dopo il nome del cluster.
+
+Correlare orari, indirizzi e porte TCP delle richieste con le catture:
+i ping di misura ICMP non dimostrano lo switch del traffico HTTP. Per provare
+entrambi i percorsi occorre variare le latenze in un ambiente controllato e
+verificare le nuove connessioni, gli EndpointSlice e le regole del kube-proxy
+del nodo che origina il traffico; non basta che i ping riescano. I due
+EndpointSlice sono riconciliati separatamente e le connessioni TCP gia' aperte
+possono rimanere sul vecchio percorso. Dopo aver modificato un'immagine,
+attendere i rollout e verificare il comportamento end-to-end prima della
+dimostrazione.

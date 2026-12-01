@@ -153,17 +153,32 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if endpoint.Conditions.Ready == nil || *endpoint.Conditions.Ready {
 			endpoint.Conditions.Ready = &endpointsReady
 		}
+		if !endpointsReady {
+			endpoint.Conditions.Serving = new(bool)
+		}
 	}
 
-	// Determine ShadowEPS type for failover label management.
-	// isIndirect: carries IPAM-remapped hub-and-spoke addresses; kube-proxy normally ignores it.
-	// isDirect:   carries direct peer IPs and normally holds kubernetes.io/service-name.
+	// Both paths retain the Service label so kube-proxy observes readiness changes.
 	isIndirect := shadowEps.Labels[forge.IndirectEndpointSliceLabelKey] == "true"
 	isDirect := !isIndirect && len(remoteConnectionsData.ByCluster) > 0
 
 	// Get existing endpointslice if it is already been created from the shadowendpointslice
 	var existingEps discoveryv1.EndpointSlice
 	err = r.Get(ctx, nsName, &existingEps)
+	if err != nil && !errors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+
+	if isDirect {
+		setPathReadiness(&newEps, !useIndirectPath(existingEps.Annotations))
+	} else if isIndirect {
+		svcName, indirectActive, pathErr := r.getIndirectPathState(ctx, shadowEps.Name, nsName.Namespace)
+		if pathErr != nil {
+			return ctrl.Result{}, fmt.Errorf("unable to determine indirect endpoint state: %w", pathErr)
+		}
+		newEps.Labels[discoveryv1.LabelServiceName] = svcName
+		setPathReadiness(&newEps, indirectActive)
+	}
 
 	switch {
 	case errors.IsNotFound(err):
@@ -172,19 +187,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 		resource.AddGlobalLabels(&newEps)
 		resource.AddGlobalAnnotations(&newEps)
-
-		// If this indirect EPS is being created while the direct connection is already in
-		// failover mode, immediately inject kubernetes.io/service-name so kube-proxy uses
-		// it from the very first moment without a flip-flop reconcile cycle.
-		if isIndirect {
-			svcName, svcErr := r.getDirectServiceNameForFailover(ctx, shadowEps.Name, nsName.Namespace)
-			if svcErr != nil {
-				return ctrl.Result{}, fmt.Errorf("unable to determine indirect endpoint service: %w", svcErr)
-			}
-			if svcName != "" {
-				newEps.Labels[discoveryv1.LabelServiceName] = svcName
-			}
-		}
 
 		if err := r.Create(ctx, &newEps, client.FieldOwner(ctrlFieldManager)); err != nil {
 			klog.Errorf("unable to create endpointslice for shadowendpointslice %q: %v", klog.KObj(&shadowEps), err)
@@ -201,33 +203,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	default:
 		klog.V(4).Infof("endpointslice %q found running, will update it", klog.KObj(&existingEps))
-
-		// Failover label management: when the direct tunnel is down, the failover controller
-		// sets DirectConnectionFailoverAnnotation on the direct EPS. The ShadowEPS controller
-		// reacts by swapping which EPS holds kubernetes.io/service-name, transparently
-		// redirecting kube-proxy traffic to the hub-and-spoke (indirect) path.
-		//
-		//   Direct ShadowEPS + failover active  → suppress service-name (kube-proxy ignores EPS)
-		//   Indirect ShadowEPS + failover active → inject service-name  (kube-proxy uses EPS)
-		//
-		// Endpoint addresses and readiness conditions are still updated normally in both cases.
-		if isDirect {
-			if useIndirectPath(existingEps.Annotations) {
-				klog.V(4).Infof("endpointslice %q is in failover mode, suppressing %q label",
-					klog.KObj(&existingEps), discoveryv1.LabelServiceName)
-				delete(newEps.Labels, discoveryv1.LabelServiceName)
-			}
-		} else if isIndirect {
-			svcName, svcErr := r.getDirectServiceNameForFailover(ctx, shadowEps.Name, nsName.Namespace)
-			if svcErr != nil {
-				return ctrl.Result{}, fmt.Errorf("unable to determine indirect endpoint service: %w", svcErr)
-			}
-			if svcName != "" {
-				klog.V(4).Infof("endpointslice %q: companion direct EPS is in failover mode, injecting %q label",
-					klog.KObj(&existingEps), discoveryv1.LabelServiceName)
-				newEps.Labels[discoveryv1.LabelServiceName] = svcName
-			}
-		}
 
 		// Create Apply object for existing endpointslice
 		epsApply := EndpointSliceApply(&newEps)
@@ -304,40 +279,34 @@ func (r *Reconciler) endpointsShouldBeUpdated(newObj, oldObj client.Object) bool
 	return oldFcNetworkReady != newFcNetworkReady || oldFcAPIServerReady != newFcAPIServerReady
 }
 
-// getDirectServiceNameForFailover checks whether the companion direct EndpointSlice for the
-// given indirect ShadowEndpointSlice is in failover mode (DirectConnectionFailoverAnnotation == "true").
-// When it is, the function returns the kubernetes.io/service-name value taken from the direct
-// ShadowEPS (which always carries this label, kept up to date by the VK from the consumer EPS).
-// Returns ("", nil) when failover is not active or the companion EPS / ShadowEPS is not found.
-func (r *Reconciler) getDirectServiceNameForFailover(ctx context.Context, indirectShadowName, namespace string) (string, error) {
+func setPathReadiness(eps *discoveryv1.EndpointSlice, active bool) {
+	if active {
+		return
+	}
+	for i := range eps.Endpoints {
+		eps.Endpoints[i].Conditions.Ready = new(bool)
+		eps.Endpoints[i].Conditions.Serving = new(bool)
+	}
+}
+
+func (r *Reconciler) getIndirectPathState(ctx context.Context, indirectShadowName, namespace string) (string, bool, error) {
 	if !strings.HasSuffix(indirectShadowName, forge.IndirectEndpointSliceSuffix) {
-		return "", nil
+		return "", false, fmt.Errorf("invalid indirect ShadowEndpointSlice name %q", indirectShadowName)
 	}
 	directName := indirectShadowName[:len(indirectShadowName)-len(forge.IndirectEndpointSliceSuffix)]
-
 	var directEPS discoveryv1.EndpointSlice
 	if err := r.Get(ctx, types.NamespacedName{Name: directName, Namespace: namespace}, &directEPS); err != nil {
-		if errors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
+		return "", false, fmt.Errorf("get direct EndpointSlice %q: %w", directName, err)
 	}
-
-	if !useIndirectPath(directEPS.Annotations) {
-		return "", nil
-	}
-
-	// The direct EPS already has its service-name label removed during failover; fetch the
-	// direct ShadowEPS (maintained by VK, always has kubernetes.io/service-name) instead.
 	var directShadow offloadingv1beta1.ShadowEndpointSlice
 	if err := r.Get(ctx, types.NamespacedName{Name: directName, Namespace: namespace}, &directShadow); err != nil {
-		if errors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
+		return "", false, fmt.Errorf("get direct ShadowEndpointSlice %q: %w", directName, err)
 	}
-
-	return directShadow.Labels[discoveryv1.LabelServiceName], nil
+	service := directShadow.Labels[discoveryv1.LabelServiceName]
+	if service == "" {
+		return "", false, fmt.Errorf("direct ShadowEndpointSlice %q has no service label", directName)
+	}
+	return service, useIndirectPath(directEPS.Annotations), nil
 }
 
 func useIndirectPath(annotations map[string]string) bool {
@@ -347,8 +316,7 @@ func useIndirectPath(annotations map[string]string) bool {
 
 // getDirectEPSFailoverHandler returns an event handler that enqueues the companion indirect
 // ShadowEndpointSlice for reconciliation whenever DirectConnectionFailoverAnnotation is set or
-// removed on a direct EPS. This ensures the indirect EPS gains or loses kubernetes.io/service-name
-// in sync with the direct EPS shedding or regaining it.
+// removed on a direct EPS, so the companion updates its readiness.
 func (r *Reconciler) getDirectEPSFailoverHandler() handler.EventHandler {
 	return handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 		return []reconcile.Request{{
@@ -370,8 +338,7 @@ func (r *Reconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, wor
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
 	}
 
-	// Trigger the companion indirect ShadowEPS reconcile when DirectConnectionFailoverAnnotation
-	// is added or removed on a direct EPS, so both EPS swap kubernetes.io/service-name together.
+	// Trigger the companion when either path preference changes.
 	directEPSFailoverPredicate := predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			lbls := e.ObjectNew.GetLabels()

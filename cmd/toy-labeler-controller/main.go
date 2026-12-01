@@ -202,8 +202,16 @@ func selectPair(shadows []unstructured.Unstructured, slices []discoveryv1.Endpoi
 		if err != nil || uid != string(d.TargetRef.UID) || len(addresses) != 1 || addresses[0] != data.ByCluster[cluster][0] {
 			return endpointPair{}, fmt.Errorf("shadow endpoint identity or cluster mapping does not match %s", shadow.GetName())
 		}
-		if (d.Conditions.Ready != nil && !*d.Conditions.Ready) || (i.Conditions.Ready != nil && !*i.Conditions.Ready) {
+		shadowReady, readySet, err := unstructured.NestedBool(shadowEndpoint, "conditions", "ready")
+		if err != nil || (readySet && !shadowReady) {
 			return endpointPair{}, fmt.Errorf("endpoint %s is not ready", d.TargetRef.UID)
+		}
+		active := d
+		if direct.Annotations[latencyPreference] == "true" || direct.Annotations[networkFailover] == "true" {
+			active = i
+		}
+		if active.Conditions.Ready != nil && !*active.Conditions.Ready {
+			return endpointPair{}, fmt.Errorf("active endpoint %s is not ready", d.TargetRef.UID)
 		}
 		if len(d.Addresses) != 1 || len(i.Addresses) != 1 || net.ParseIP(d.Addresses[0]) == nil ||
 			net.ParseIP(i.Addresses[0]) == nil || d.Addresses[0] == i.Addresses[0] {
@@ -347,15 +355,11 @@ func (lc *LatencyController) switchPath(pair endpointPair, indirect bool) error 
 		"resourceVersion": current.ResourceVersion,
 		"annotations":     map[string]interface{}{latencyPreference: preference},
 	}
-	if indirect {
-		meta["labels"] = map[string]interface{}{ServiceNameLabel: nil}
-	}
 	patch, err := json.Marshal(map[string]interface{}{"metadata": meta})
 	if err != nil {
 		return err
 	}
-	if (current.Annotations[latencyPreference] == "true") != indirect ||
-		(indirect && current.Labels[ServiceNameLabel] != "") {
+	if (current.Annotations[latencyPreference] == "true") != indirect {
 		if _, err := client.Patch(lc.ctx, pair.directName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 			return fmt.Errorf("patch latency preference: %w", err)
 		}
@@ -382,10 +386,13 @@ func (lc *LatencyController) switchPath(pair endpointPair, indirect bool) error 
 		if !indirect && direct.Annotations[networkFailover] == "true" {
 			return fmt.Errorf("network failover is active; direct path cannot be confirmed")
 		}
-		directActive := direct.Labels[ServiceNameLabel] == lc.config.TargetService
-		indirectActive := alternate.Labels[ServiceNameLabel] == lc.config.TargetService
+		directActive := direct.Labels[ServiceNameLabel] == lc.config.TargetService &&
+			(direct.Endpoints[0].Conditions.Ready == nil || *direct.Endpoints[0].Conditions.Ready)
+		indirectActive := alternate.Labels[ServiceNameLabel] == lc.config.TargetService &&
+			(alternate.Endpoints[0].Conditions.Ready == nil || *alternate.Endpoints[0].Conditions.Ready)
 		if directActive != indirectActive && indirectActive == indirect {
-			klog.Infof("Confirmed %s path for %s (endpoint %s)", map[bool]string{true: "indirect", false: "direct"}[indirect], lc.config.TargetService, pair.uid)
+			klog.Infof("EndpointSlices select %s path for %s (endpoint %s); kube-proxy convergence is not verified",
+				map[bool]string{true: "indirect", false: "direct"}[indirect], lc.config.TargetService, pair.uid)
 			return nil
 		}
 		select {

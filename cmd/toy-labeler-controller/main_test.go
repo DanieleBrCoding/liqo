@@ -29,7 +29,8 @@ func testPair() ([]unstructured.Unstructured, []discoveryv1.EndpointSlice) {
 	}}
 	ref := &corev1.ObjectReference{UID: types.UID("pod-uid")}
 	direct := discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "server-1", Namespace: "demo", Labels: map[string]string{ServiceNameLabel: "demo-server"}}, Endpoints: []discoveryv1.Endpoint{{TargetRef: ref, Addresses: []string{"10.202.1.13"}}}}
-	indirect := discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "server-1-indirect", Namespace: "demo", Labels: map[string]string{IsIndirectLabel: "true"}}, Endpoints: []discoveryv1.Endpoint{{TargetRef: ref.DeepCopy(), Addresses: []string{"10.60.0.7"}}}}
+	inactive := false
+	indirect := discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "server-1-indirect", Namespace: "demo", Labels: map[string]string{IsIndirectLabel: "true", ServiceNameLabel: "demo-server"}}, Endpoints: []discoveryv1.Endpoint{{TargetRef: ref.DeepCopy(), Addresses: []string{"10.60.0.7"}, Conditions: discoveryv1.EndpointConditions{Ready: &inactive}}}}
 	return []unstructured.Unstructured{shadow}, []discoveryv1.EndpointSlice{direct, indirect}
 }
 
@@ -57,6 +58,13 @@ func TestSelectPair(t *testing.T) {
 		{"not ready", func(s []unstructured.Unstructured, e []discoveryv1.EndpointSlice) ([]unstructured.Unstructured, []discoveryv1.EndpointSlice) {
 			ready := false
 			e[0].Endpoints[0].Conditions.Ready = &ready
+			return s, e
+		}},
+		{"remote pod not ready", func(s []unstructured.Unstructured, e []discoveryv1.EndpointSlice) ([]unstructured.Unstructured, []discoveryv1.EndpointSlice) {
+			_ = unstructured.SetNestedSlice(s[0].Object, []interface{}{map[string]interface{}{
+				"addresses": []interface{}{"10.202.1.13"}, "targetRef": map[string]interface{}{"uid": "pod-uid"},
+				"conditions": map[string]interface{}{"ready": false},
+			}}, "spec", "template", "endpoints")
 			return s, e
 		}},
 		{"multiple endpoints", func(s []unstructured.Unstructured, e []discoveryv1.EndpointSlice) ([]unstructured.Unstructured, []discoveryv1.EndpointSlice) {
@@ -88,6 +96,21 @@ func TestSelectPair(t *testing.T) {
 				t.Fatal("expected an error")
 			}
 		})
+	}
+}
+
+func TestSelectPairWhenIndirectIsActive(t *testing.T) {
+	shadows, slices := testPair()
+	slices[0].Annotations = map[string]string{latencyPreference: "true"}
+	ready, inactive := true, false
+	slices[0].Endpoints[0].Conditions.Ready = &inactive
+	slices[1].Endpoints[0].Conditions.Ready = &ready
+	if _, err := selectPair(shadows, slices, "demo-server", "provider2"); err != nil {
+		t.Fatalf("inactive direct path must remain measurable: %v", err)
+	}
+	slices[1].Endpoints[0].Conditions.Ready = &inactive
+	if _, err := selectPair(shadows, slices, "demo-server", "provider2"); err == nil {
+		t.Fatal("expected unavailable active path to be rejected")
 	}
 }
 
@@ -130,10 +153,11 @@ func TestSwitchPathIndirect(t *testing.T) {
 	pair := endpointPair{directName: "server-1", uid: "pod-uid", directIP: "10.202.1.13", indirectIP: "10.60.0.7"}
 	client.PrependReactor("patch", "endpointslices", func(a ktesting.Action) (bool, runtime.Object, error) {
 		direct := slices[0].DeepCopy()
-		delete(direct.Labels, ServiceNameLabel)
 		direct.Annotations = map[string]string{latencyPreference: "true"}
 		indirect := slices[1].DeepCopy()
-		indirect.Labels[ServiceNameLabel] = "demo-server"
+		ready, inactive := true, false
+		direct.Endpoints[0].Conditions.Ready = &inactive
+		indirect.Endpoints[0].Conditions.Ready = &ready
 		if err := client.Tracker().Update(discoveryv1.SchemeGroupVersion.WithResource("endpointslices"), direct, "demo"); err != nil {
 			return true, nil, err
 		}
